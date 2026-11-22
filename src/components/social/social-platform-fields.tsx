@@ -672,7 +672,8 @@ function GoogleBusinessFields({
           minLength={2}
           maxLength={32}
           value={text(options.languageCode)}
-          onChange={(event) => set("languageCode", event.target.value || undefined)}
+          // It keeps even nothing, so the default never comes back while the person types.
+          onChange={(event) => set("languageCode", event.target.value)}
         />
       </Field>
       {(options.topicType === "EVENT" || options.topicType === "OFFER") && (
