@@ -14,6 +14,7 @@ import type {
   TikTokCreatorSettings,
 } from "@/api/social"
 import { SocialMediaAssetUploadMetadata } from "@/lib/social-media-schema"
+import { socialTakesCover } from "@/lib/social-options"
 
 export const SocialPlatformLabels: Record<SocialAccount["platform"], string> = {
   instagram: "Instagram",
@@ -75,7 +76,12 @@ const TikTokPublishingChoices = z.object({
 /** The choices a saved TikTok destination publishes with, as the server stored them. */
 export const TikTokSavedChoices = z.discriminatedUnion("format", [
   z.object({ format: z.literal("inbox") }),
-  TikTokPublishingChoices.extend({ format: z.literal("video"), allowDuet: z.boolean(), allowStitch: z.boolean() }),
+  TikTokPublishingChoices.extend({
+    format: z.literal("video"),
+    allowDuet: z.boolean(),
+    allowStitch: z.boolean(),
+    videoCoverTimestampMs: z.number().optional(),
+  }),
   TikTokPublishingChoices.extend({ format: z.literal("photo"), autoAddMusic: z.boolean() }),
 ])
 
@@ -123,24 +129,74 @@ export type SocialDestinationDraft = {
   options: Record<string, unknown>
   customContent: string | null
   mediaItems: SocialMediaItem[] | null
+  /** The image asset this account alone takes as its video's cover. It publishes after the video in its own media. */
+  cover: string | null
+  /** The video the chosen cover is a frame of, saved as a time or as an image. */
+  frameOf: string | null
 }
 export type SocialDraft = { content: string; mediaItems: SocialMediaItem[]; destinations: SocialDestinationDraft[] }
+
+export function socialDestinationMedia(draft: SocialDraft, destination: SocialDestinationDraft) {
+  return destination.mediaItems ?? draft.mediaItems
+}
+
+/** Whether two lists hold the same files in the same order, as an account's untouched copy of the shared media does. */
+export function socialSameMedia(a: readonly SocialMediaItem[], b: readonly SocialMediaItem[]) {
+  return a.length === b.length && a.every((item, index) => item.assetId === b[index]!.assetId)
+}
+
+/** A destination's media as it publishes: its cover follows the video in that account's own media, in place of any
+ * photo left there. */
+export function socialPublishedMedia(
+  draft: SocialDraft,
+  destination: SocialDestinationDraft,
+  platform: SocialAccount["platform"],
+  options: Record<string, unknown>,
+  videos: ReadonlySet<string>,
+) {
+  return destination.cover !== null && socialTakesCover(platform, options)
+    ? [
+        ...socialDestinationMedia(draft, destination).filter((item) => videos.has(item.assetId)),
+        { assetId: destination.cover },
+      ]
+    : destination.mediaItems
+}
+
+function draftMedia(items: SocialPost["mediaItems"]): SocialMediaItem[] {
+  return items.map(({ assetId, altText }) => ({ assetId, ...(altText === undefined ? {} : { altText }) }))
+}
+
+// The inverse of publishing: the image after the video is the cover, what is left is the shared media unless it
+// differs, and a saved time is a frame of the video there.
+function draftMediaAndCover(post: SocialPost, destination: SocialPost["platforms"][number]) {
+  const options = destination.platformSpecificData
+  const media = destination.mediaItems ?? post.mediaItems
+  const timed = options.thumbOffsetMs !== undefined || options.videoCoverTimestampMs !== undefined
+  const frameOf = (timed && media.find((item) => item.asset.contentType === "video/mp4")?.assetId) || null
+  if (destination.mediaItems === null) return { mediaItems: null, cover: null, frameOf }
+  const own = draftMedia(destination.mediaItems)
+  const last = destination.mediaItems.at(-1)
+  if (own.length !== 2 || last!.asset.contentType === "video/mp4" || !socialTakesCover(destination.platform, options))
+    return { mediaItems: own, cover: null, frameOf }
+  const video = own.slice(0, 1)
+  const shared = JSON.stringify(video) === JSON.stringify(draftMedia(post.mediaItems))
+  return { mediaItems: shared ? null : video, cover: last!.assetId, frameOf: null }
+}
 
 export function socialDraft(post?: SocialPost): SocialDraft {
   if (post === undefined) return { content: "", mediaItems: [], destinations: [] }
   return {
     content: post.content,
-    mediaItems: post.mediaItems.map(({ assetId, altText }) => ({
-      assetId,
-      ...(altText === undefined ? {} : { altText }),
-    })),
+    mediaItems: draftMedia(post.mediaItems),
     destinations: post.platforms.map((destination) => ({
       accountId: destination.accountId,
       options: {
         ...Object.fromEntries(
           Object.entries(destination.platformSpecificData).filter(
-            ([key]) =>
+            ([key, value]) =>
               key !== "creatorInfoFingerprint" &&
+              // A saved feed post is what the default gives its media, so the format goes on following that media.
+              (destination.platform !== "instagram" || key !== "format" || value !== "post") &&
               (destination.platform !== "tiktok" || (key !== "durationSeconds" && key !== "privacyLevel")),
           ),
         ),
@@ -161,13 +217,7 @@ export function socialDraft(post?: SocialPost): SocialDraft {
           : {}),
       },
       customContent: destination.customContent,
-      mediaItems:
-        destination.mediaItems === null
-          ? null
-          : destination.mediaItems.map(({ assetId, altText }) => ({
-              assetId,
-              ...(altText === undefined ? {} : { altText }),
-            })),
+      ...draftMediaAndCover(post, destination),
     })),
   }
 }

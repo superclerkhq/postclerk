@@ -6,9 +6,20 @@ type Media = readonly Pick<SocialAsset, "contentType">[]
 
 const none = () => ({})
 
+/** YouTube and an Instagram Reel publish the image after their video, in the same media list, as its cover. */
+export function socialTakesCover(platform: SocialAccount["platform"], options: Record<string, unknown>) {
+  return platform === "youtube" || (platform === "instagram" && options.format === "reel")
+}
+
 // What each network's settings start as. YouTube's declarations stay the person's to make, as TikTok's are.
-const DEFAULTS: Record<SocialAccount["platform"], (media: Media, caption: string) => Record<string, unknown>> = {
-  instagram: (media) => ({ format: media.length === 1 && media[0].contentType === "video/mp4" ? "reel" : "post" }),
+const DEFAULTS: Record<
+  SocialAccount["platform"],
+  (media: Media, caption: string, cover: string | null) => Record<string, unknown>
+> = {
+  // A chosen cover image makes it a Reel, the one format that takes one.
+  instagram: (media, _caption, cover) => ({
+    format: cover || (media.length === 1 && media[0].contentType === "video/mp4") ? "reel" : "post",
+  }),
   youtube: (_media, caption) => ({
     title: Array.from(caption.split("\n")[0].replace(/[<>]/g, "").trim()).slice(0, 100).join(""),
     categoryId: "22",
@@ -26,8 +37,13 @@ const DEFAULTS: Record<SocialAccount["platform"], (media: Media, caption: string
  * The settings a destination starts with for its media and caption. They are never stored: the person's own
  * choices go on top wherever a destination is shown or saved, so the defaults follow the media until then.
  */
-export function defaultOptions(platform: SocialAccount["platform"], media: Media, caption: string) {
-  return DEFAULTS[platform](media, caption)
+export function defaultOptions(
+  platform: SocialAccount["platform"],
+  media: Media,
+  caption: string,
+  cover: string | null = null,
+) {
+  return DEFAULTS[platform](media, caption, cover)
 }
 
 export function setSocialPlatformOption(
@@ -54,7 +70,7 @@ export function setSocialPlatformOption(
     if (platform === "tiktok") {
       for (const field of value === "video"
         ? ["photoCoverIndex", "autoAddMusic", "title"]
-        : ["allowDuet", "allowStitch"])
+        : ["allowDuet", "allowStitch", "videoCoverTimestampMs"])
         delete next[field]
     }
   }

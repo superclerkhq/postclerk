@@ -36,6 +36,8 @@ export type StagedUpload = {
   id: string
   /** The account whose own media this file joins; null for the media every account shares. */
   accountId: string | null
+  /** Set when the file is that account's cover rather than part of its media, with the video it is a frame of. */
+  cover: { frameOf: string | null } | null
   file: File
   access: "public" | "private"
   /** Kept across retries, so a retry after a lost response confirms the same asset instead of making another. */
@@ -202,7 +204,7 @@ function MediaTile({
   )
 }
 
-function UploadTile({
+export function UploadTile({
   upload,
   onRetry,
   onDiscard,

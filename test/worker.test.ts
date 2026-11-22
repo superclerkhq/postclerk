@@ -271,3 +271,47 @@ test("when Superclerk can't be reached, the person sees a message, not a crash",
   await arriving.request("/oauth/signin", { method: "POST", headers: form })
   expect(problem(await arriving.request("/oauth/callback?code=the-code"))).toContain("hit a problem")
 })
+
+test("a picker's video is signed once, then comes by range without the key or a cookie going to storage", async () => {
+  const { visitor } = await signIn()
+  sent = []
+  answer = (request) =>
+    request.url.startsWith(SUPERCLERK)
+      ? Response.json({ url: "https://storage.test/video?signed", expiresAt: Date.now() + 300_000 })
+      : new Response("bytes", {
+          status: 206,
+          headers: { "content-type": "video/mp4", "content-range": "bytes 10-14/99", "set-cookie": "storage=1" },
+        })
+  const { url } = await (await visitor.request("/api/frames/media_1")).json()
+  expect(url).not.toContain("storage.test")
+  for (const range of ["bytes=0-9", "bytes=10-14", "bytes=20-"]) {
+    const response = await visitor.request(url, { headers: { range } })
+    expect(response.status).toBe(206)
+    expect(response.headers.get("content-range")).toBe("bytes 10-14/99")
+    expect(response.headers.getSetCookie()).toEqual([])
+    expect(await response.text()).toBe("bytes")
+  }
+  const [signed, ...stored] = sent
+  expect(signed.url).toBe(`${SUPERCLERK}/v1/social/media/media_1/download`)
+  expect(signed.headers.get("authorization")).toBe(`Bearer ${KEY}`)
+  expect(stored.map((request) => [request.url, request.headers.get("range")])).toEqual([
+    ["https://storage.test/video?signed", "bytes=0-9"],
+    ["https://storage.test/video?signed", "bytes=10-14"],
+    ["https://storage.test/video?signed", "bytes=20-"],
+  ])
+  expect(stored.some((request) => request.headers.has("authorization") || request.headers.has("cookie"))).toBe(false)
+})
+
+test("a frames link this app didn't seal reaches no storage", async () => {
+  const { visitor } = await signIn()
+  sent = []
+  const forged = await visitor.request("/api/frames/link/https%3A%2F%2Finternal.test%2F")
+  expect(forged.status).toBe(404)
+  expect(sent).toEqual([])
+})
+
+test("nobody signed out reads a video's frames", async () => {
+  expect((await browser().request("/api/frames/media_1")).status).toBe(401)
+  expect((await browser().request("/api/frames/link/anything")).status).toBe(401)
+  expect(sent).toEqual([])
+})

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { SocialAccount } from "../src/api/social"
-import { defaultOptions, fieldProblems, setSocialPlatformOption } from "../src/lib/social-options"
+import { defaultOptions, fieldProblems, setSocialPlatformOption, socialTakesCover } from "../src/lib/social-options"
 
 const video = { contentType: "video/mp4" } as const
 const photo = { contentType: "image/jpeg" } as const
@@ -98,4 +98,16 @@ test("every other refused field keeps the API's own words, by its account or els
     { account: undefined, label: "content", problem: "Value does not satisfy the maximum constraint 63206." },
     { account: undefined, label: "platforms", problem: "Value does not satisfy the maximum constraint 50." },
   ])
+})
+
+test("only YouTube and an Instagram Reel take an image as their video's cover", () => {
+  expect(socialTakesCover("youtube", {})).toBe(true)
+  expect(socialTakesCover("instagram", { format: "reel" })).toBe(true)
+  expect(socialTakesCover("instagram", { format: "post" })).toBe(false)
+  expect(socialTakesCover("tiktok", { format: "video" })).toBe(false)
+})
+
+test("a TikTok cover frame goes when the post stops being a video", () => {
+  const options = { format: "video", videoCoverTimestampMs: 3200 }
+  expect(setSocialPlatformOption("tiktok", options, "format", "photo")).toEqual({ format: "photo" })
 })

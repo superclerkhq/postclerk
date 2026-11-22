@@ -15,6 +15,8 @@ type Env = {
 type Session = { key: string; workspace: { id: string; name: string } }
 /** A sign-in waiting for Superclerk to send the browser back: its PKCE verifier. */
 type SignIn = { verifier: string }
+/** A video's storage link, signed by Superclerk, for one frame picker. */
+type Frames = { url: string }
 type Types = { Bindings: Env; Variables: { session: Session } }
 type App = Context<Types>
 
@@ -44,7 +46,7 @@ function secret(env: Env) {
 }
 
 /** Encrypts a value so only this Worker reads it, for one purpose and until it expires (a JWE, RFC 7516). */
-const seal = async (env: Env, purpose: string, value: Session | SignIn, seconds: number) =>
+const seal = async (env: Env, purpose: string, value: Session | SignIn | Frames, seconds: number) =>
   new EncryptJWT(value)
     .setProtectedHeader({ alg: "dir", enc: "A256GCM" })
     .setAudience(purpose)
@@ -270,6 +272,36 @@ app.post("/api/upload", async (c) => {
     method: "POST",
     headers: { authorization, "idempotency-key": crypto.randomUUID() },
   })
+})
+
+/**
+ * A page reads a video's frames back only from its own site or with storage's CORS, which storage gives Superclerk's
+ * own sites alone. So the frame picker's video passes through here, by range as a player seeks. Superclerk signs its
+ * link for a picker, sealed so the page can't name another, which the picker renews before it expires: signing on
+ * every seek would spend the key's rate limit.
+ */
+app.get("/api/frames/:id", async (c) => {
+  const signed = await fetch(
+    new URL(`/v1/social/media/${encodeURIComponent(c.req.param("id"))}/download`, c.env.SUPERCLERK_URL),
+    { headers: { authorization: `Bearer ${c.var.session.key}` } },
+  )
+  if (!signed.ok) return unlessEnded(c, signed)
+  const { url, expiresAt } = (await signed.json()) as Frames & { expiresAt: number }
+  const seconds = Math.floor((expiresAt - Date.now()) / 1000)
+  return c.json({ url: `/api/frames/link/${await seal(c.env, "frames", { url }, seconds)}` })
+})
+
+app.get("/api/frames/link/:token", async (c) => {
+  const link = await unseal<Frames>(c.env, "frames", c.req.param("token"))
+  if (!link) return c.json({ error: { code: "expired", message: "Close the frames and open them again." } }, 404)
+  const range = c.req.header("range")
+  const video = await fetch(link.url, { headers: range ? { range } : {} })
+  const headers = new Headers({ "cache-control": "private, no-store", "x-content-type-options": "nosniff" })
+  for (const name of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+    const value = video.headers.get(name)
+    if (value !== null) headers.set(name, value)
+  }
+  return new Response(video.body, { status: video.status, headers })
 })
 
 /** Superclerk's own API, called with the person's key. The key's scopes decide what it may do. */

@@ -8,6 +8,7 @@ import { Field, TextInput, Toggle } from "@/components/common/form"
 import { SelectMenu, type SelectMenuItem } from "@/components/common/select-menu"
 import { socialTikTokCreatorQuery, TikTokSavedChoices, type TikTokCreatorSettings } from "@/lib/social"
 import { setSocialPlatformOption } from "@/lib/social-options"
+import { frameTime } from "./social-cover"
 
 const TIKTOK_PRIVACY_LABELS: Record<TikTokCreatorSettings["privacyLevelOptions"][number], string> = {
   PUBLIC_TO_EVERYONE: "Everyone",
@@ -64,6 +65,12 @@ export function TikTokPublishing({
     ["Comments", choices.allowComment ? "On" : "Off"],
     ...(choices.format === "video"
       ? ([
+          [
+            "Video cover",
+            choices.videoCoverTimestampMs === undefined
+              ? "First frame"
+              : `Frame at ${frameTime(choices.videoCoverTimestampMs)}`,
+          ],
           ["Duet", choices.allowDuet ? "On" : "Off"],
           ["Stitch", choices.allowStitch ? "On" : "Off"],
         ] as [string, string][])
@@ -207,22 +214,6 @@ export function PlatformFields({ account, options: chosen, defaults, onChange, m
             onChange={(value) => set("format", value)}
             hint="Feed: JPEG or carousel. Reels: MP4. Stories have no caption."
           />
-          {(video || options.thumbOffsetMs !== undefined) && (
-            <Field label="Video cover" optional hint="The second of the video to use as its cover image.">
-              <TextInput
-                type="number"
-                min={0}
-                step={0.1}
-                value={typeof options.thumbOffsetMs === "number" ? options.thumbOffsetMs / 1000 : ""}
-                onChange={(event) =>
-                  set(
-                    "thumbOffsetMs",
-                    event.target.value === "" ? undefined : Math.round(event.target.valueAsNumber * 1000),
-                  )
-                }
-              />
-            </Field>
-          )}
         </div>
       )
     case "facebook":
@@ -365,9 +356,6 @@ export function PlatformFields({ account, options: chosen, defaults, onChange, m
             checked={options.communityGuidelinesCertified === true}
             onCheckedChange={(value) => set("communityGuidelinesCertified", value)}
           />
-          <p className="text-xs text-muted-foreground">
-            Upload the MP4 first, then an optional JPEG/PNG thumbnail up to 2 MiB.
-          </p>
         </div>
       )
     case "googlebusiness":

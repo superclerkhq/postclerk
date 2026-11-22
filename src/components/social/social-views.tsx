@@ -405,6 +405,8 @@ export function FeedView({
       ) : (
         <div className="grid grid-cols-3 gap-0.5 overflow-hidden rounded-lg">
           {entries.map(({ post, destination, media }) => {
+            // The profile grid shows a Reel's cover, which publishes after its video.
+            const tile = destination.platformSpecificData.format === "reel" ? media.at(-1) : media[0]
             const caption = destination.customContent === null ? post.content : destination.customContent
             return (
               <button
@@ -414,8 +416,8 @@ export function FeedView({
                 aria-label={caption || "Media post"}
                 className="group relative aspect-[3/4] cursor-pointer overflow-hidden bg-surface-soft text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
               >
-                {media[0] ? (
-                  <MediaPreview asset={media[0].asset} altText={media[0].altText} className="size-full" />
+                {tile ? (
+                  <MediaPreview asset={tile.asset} altText={tile.altText} className="size-full" />
                 ) : (
                   <span className="line-clamp-6 p-2.5 text-xs leading-snug text-foreground/80">{caption}</span>
                 )}

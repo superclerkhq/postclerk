@@ -12,7 +12,10 @@ import { DialogFooter } from "@/components/ui/dialog"
 import { errorMessage } from "@/lib/errors"
 import {
   socialContent,
+  socialDestinationMedia,
   socialDraft,
+  socialPublishedMedia,
+  socialSameMedia,
   socialScheduledFor,
   socialTikTokCreatorQuery,
   socialTikTokPublishingProblem,
@@ -22,9 +25,10 @@ import {
   type SocialDraft,
   type TikTokCreatorSettings,
 } from "@/lib/social"
-import { defaultOptions, fieldProblems } from "@/lib/social-options"
+import { defaultOptions, fieldProblems, socialTakesCover } from "@/lib/social-options"
 import { cn } from "@/lib/utils"
 import { PlatformLogo } from "./social-logo"
+import { CoverField, coverChoices, type FrameOption } from "./social-cover"
 import { assetKey, MediaTray, type StagedUpload } from "./social-media"
 import { PlatformFields, TikTokDeclaration } from "./social-platform-fields"
 
@@ -34,6 +38,9 @@ export type ComposerAction =
   | { type: "edit"; update: (draft: SocialDraft) => SocialDraft }
   | { type: "select"; accountId: string; selected: boolean }
   | { type: "own-media"; accountId: string; own: boolean }
+  | { type: "cover"; accountIds: string[]; assetId: string; media: readonly SocialMediaItem[] }
+  | { type: "frame"; accountId: string; option: FrameOption; ms: number; videoId: string }
+  | { type: "no-cover"; accountId: string }
   | { type: "stage"; uploads: StagedUpload[] }
   | { type: "uploaded"; id: string; assetId: string }
   | { type: "failed"; id: string; error: string }
@@ -44,11 +51,52 @@ function appendAsset(media: SocialMediaItem[], assetId: string) {
   return media.some((item) => item.assetId === assetId) ? media : [...media, { assetId }]
 }
 
+function updateDestination(
+  draft: SocialDraft,
+  accountId: string,
+  update: (destination: SocialDestinationDraft) => SocialDestinationDraft,
+): SocialDraft {
+  return {
+    ...draft,
+    destinations: draft.destinations.map((item) => (item.accountId === accountId ? update(item) : item)),
+  }
+}
+
+// A new choice of cover replaces one still uploading, so a late upload can't undo it.
+function withoutCoverUploads(uploads: StagedUpload[], accountId: string) {
+  return uploads.filter((upload) => upload.accountId !== accountId || !upload.cover)
+}
+
+function withoutFrame({ thumbOffsetMs: _, videoCoverTimestampMs: __, ...options }: Record<string, unknown>) {
+  return options
+}
+
+function withImageCover(destination: SocialDestinationDraft, assetId: string, frameOf: string | null) {
+  return { ...destination, options: withoutFrame(destination.options), cover: assetId, frameOf }
+}
+
+// A frame belongs to one video, so it goes when that video leaves its account, as a time or a captured image.
+function framesStayWithTheirVideo(draft: SocialDraft): SocialDraft {
+  return {
+    ...draft,
+    destinations: draft.destinations.map((item) =>
+      item.frameOf === null || socialDestinationMedia(draft, item).some((media) => media.assetId === item.frameOf)
+        ? item
+        : { ...item, options: withoutFrame(item.options), cover: null, frameOf: null },
+    ),
+  }
+}
+
 /**
  * The composer's one owner of the draft and the files still on their way into it. Taking an account off
  * the post, or giving it back the shared media, discards that account's files in the same step.
  */
 export function composerReducer(state: ComposerState, action: ComposerAction): ComposerState {
+  const next = reduceComposer(state, action)
+  return next.draft === state.draft ? next : { ...next, draft: framesStayWithTheirVideo(next.draft) }
+}
+
+function reduceComposer(state: ComposerState, action: ComposerAction): ComposerState {
   const { draft, uploads } = state
   switch (action.type) {
     case "edit":
@@ -60,7 +108,14 @@ export function composerReducer(state: ComposerState, action: ComposerAction): C
               ...draft,
               destinations: [
                 ...draft.destinations,
-                { accountId: action.accountId, options: {}, customContent: null, mediaItems: null },
+                {
+                  accountId: action.accountId,
+                  options: {},
+                  customContent: null,
+                  mediaItems: null,
+                  cover: null,
+                  frameOf: null,
+                },
               ],
             },
             uploads,
@@ -79,7 +134,45 @@ export function composerReducer(state: ComposerState, action: ComposerAction): C
               : item,
           ),
         },
-        uploads: action.own ? uploads : uploads.filter((upload) => upload.accountId !== action.accountId),
+        uploads: action.own
+          ? uploads
+          : uploads.filter((upload) => upload.accountId !== action.accountId || upload.cover),
+      }
+    case "cover": {
+      // The photo leaves every copy of the list it was in. An untouched copy is as shared as the original.
+      const without = (media: SocialMediaItem[]) =>
+        socialSameMedia(media, action.media) ? media.filter((item) => item.assetId !== action.assetId) : media
+      return {
+        draft: {
+          ...draft,
+          mediaItems: without(draft.mediaItems),
+          destinations: draft.destinations.map((item) => {
+            const moved = { ...item, mediaItems: item.mediaItems && without(item.mediaItems) }
+            return action.accountIds.includes(item.accountId) ? withImageCover(moved, action.assetId, null) : moved
+          }),
+        },
+        uploads: action.accountIds.reduce(withoutCoverUploads, uploads),
+      }
+    }
+    case "frame":
+      return {
+        draft: updateDestination(draft, action.accountId, (item) => ({
+          ...item,
+          options: { ...item.options, [action.option]: action.ms },
+          cover: null,
+          frameOf: action.videoId,
+        })),
+        uploads: withoutCoverUploads(uploads, action.accountId),
+      }
+    case "no-cover":
+      return {
+        draft: updateDestination(draft, action.accountId, (item) => ({
+          ...item,
+          options: withoutFrame(item.options),
+          cover: null,
+          frameOf: null,
+        })),
+        uploads: withoutCoverUploads(uploads, action.accountId),
       }
     case "stage":
       return { draft, uploads: [...uploads, ...action.uploads] }
@@ -91,14 +184,11 @@ export function composerReducer(state: ComposerState, action: ComposerAction): C
         draft:
           upload.accountId === null
             ? { ...draft, mediaItems: appendAsset(draft.mediaItems, action.assetId) }
-            : {
-                ...draft,
-                destinations: draft.destinations.map((item) => {
-                  if (item.accountId !== upload.accountId) return item
-                  if (item.mediaItems === null) throw new Error("An account's own upload outlived its own media")
-                  return { ...item, mediaItems: appendAsset(item.mediaItems, action.assetId) }
-                }),
-              },
+            : updateDestination(draft, upload.accountId, (item) => {
+                if (upload.cover) return withImageCover(item, action.assetId, upload.cover.frameOf)
+                if (item.mediaItems === null) throw new Error("An account's own upload outlived its own media")
+                return { ...item, mediaItems: appendAsset(item.mediaItems, action.assetId) }
+              }),
         uploads: uploads.filter((item) => item.id !== action.id),
       }
     }
@@ -296,7 +386,10 @@ export function Composer({
     ...new Set(
       [
         ...draft.mediaItems,
-        ...draft.destinations.flatMap((destination) => (destination.mediaItems === null ? [] : destination.mediaItems)),
+        ...draft.destinations.flatMap((destination) => [
+          ...(destination.mediaItems ?? []),
+          ...(destination.cover === null ? [] : [{ assetId: destination.cover }]),
+        ]),
       ].map((item) => item.assetId),
     ),
   ]
@@ -317,8 +410,9 @@ export function Composer({
   const defaultsFor = (destination: SocialDestinationDraft) =>
     defaultOptions(
       accountFor(destination.accountId).platform,
-      (destination.mediaItems ?? draft.mediaItems).flatMap((item) => assets.get(item.assetId) ?? []),
+      socialDestinationMedia(draft, destination).flatMap((item) => assets.get(item.assetId) ?? []),
       destination.customContent ?? draft.content,
+      destination.cover,
     )
   const tiktokDestinations = draft.destinations.filter(
     (destination) => accountFor(destination.accountId).platform === "tiktok",
@@ -354,12 +448,18 @@ export function Composer({
     }
     await cache.invalidateQueries({ queryKey: ["social", "library"] })
   }
-  const addFiles = (accountId: string | null, files: File[], fileAccess: "public" | "private") => {
+  const addFiles = (
+    accountId: string | null,
+    files: File[],
+    fileAccess: "public" | "private",
+    cover: StagedUpload["cover"] = null,
+  ) => {
     // Drops and pastes land on elements a disabled fieldset doesn't reach, so every way in is closed here.
     if (files.length === 0 || save.isPending || !editable) return
     const batch: StagedUpload[] = files.map((file) => ({
       id: crypto.randomUUID(),
       accountId,
+      cover,
       file,
       access: fileAccess,
       key: crypto.randomUUID(),
@@ -377,13 +477,21 @@ export function Composer({
     item.abort.abort()
     dispatch({ type: "discard", id: item.id })
   }
-  const abortFor = (accountId: string) => {
-    for (const item of uploads) if (item.accountId === accountId) item.abort.abort()
+  const mediaUploads = (accountId: string | null) =>
+    uploads.filter((item) => item.accountId === accountId && !item.cover)
+  const coverUploads = (accountId: string) => uploads.filter((item) => item.accountId === accountId && item.cover)
+  const abort = (batch: readonly StagedUpload[]) => {
+    for (const item of batch) item.abort.abort()
   }
   const close = () => {
     if (save.isPending) return
-    for (const item of uploads) item.abort.abort()
+    abort(uploads)
     onClose()
+  }
+  const chooseCover = (action: Extract<ComposerAction, { type: "cover" | "frame" | "no-cover" }>) => {
+    abort((action.type === "cover" ? action.accountIds : [action.accountId]).flatMap(coverUploads))
+    dispatch(action)
+    save.reset()
   }
   const edit = (update: (current: SocialDraft) => SocialDraft) => {
     dispatch({ type: "edit", update })
@@ -420,10 +528,14 @@ export function Composer({
         const creator = cache.getQueryData(key)
         if (creator !== undefined) creators.set(account.id, creator)
       }
-      const destinations = draft.destinations.map((item) => ({
-        ...item,
-        options: { ...defaultsFor(item), ...item.options },
-      }))
+      const videos = new Set(
+        [...assets.values()].flatMap((asset) => (asset.contentType === "video/mp4" ? [asset.id] : [])),
+      )
+      const destinations = draft.destinations.map((item) => {
+        const options = { ...defaultsFor(item), ...item.options }
+        const platform = accountFor(item.accountId).platform
+        return { ...item, options, mediaItems: socialPublishedMedia(draft, item, platform, options, videos) }
+      })
       const content = socialContent({ ...draft, destinations }, accounts, creators)
       if (post !== undefined) {
         const body = { ...content, expectedRevision: post.revision }
@@ -467,7 +579,7 @@ export function Composer({
         ? "Send now"
         : INTENTS.find((item) => item.id === intent)!.submit
   const select = (accountId: string, selected: boolean) => {
-    if (!selected) abortFor(accountId)
+    if (!selected) abort([...mediaUploads(accountId), ...coverUploads(accountId)])
     dispatch({ type: "select", accountId, selected })
     save.reset()
   }
@@ -601,7 +713,7 @@ export function Composer({
             <MediaTray
               label="Photos and video"
               items={draft.mediaItems}
-              uploads={uploads.filter((item) => item.accountId === null)}
+              uploads={mediaUploads(null)}
               initialAssets={initialAssets}
               access={accessFor(onlyYouTube)}
               onFiles={(files) => addFiles(null, files, onlyYouTube ? access : "public")}
@@ -647,10 +759,23 @@ export function Composer({
                 if (account.status === "disabled" && destination === undefined) return null
                 const unavailable = account.status !== "active"
                 const youtube = account.platform === "youtube"
-                const media =
-                  destination === undefined || destination.mediaItems === null
-                    ? draft.mediaItems
-                    : destination.mediaItems
+                const media = destination === undefined ? draft.mediaItems : socialDestinationMedia(draft, destination)
+                const defaults = destination === undefined ? {} : defaultsFor(destination)
+                const options = { ...defaults, ...destination?.options }
+                const choices = coverChoices(account.platform, options)
+                // Every account that read the photo as its cover keeps it once the photo leaves their media.
+                const coverAccounts = () =>
+                  draft.destinations.flatMap((item) => {
+                    if (item.accountId === account.id) return [item.accountId]
+                    if (item.cover !== null || !socialSameMedia(socialDestinationMedia(draft, item), media)) return []
+                    const chosen = { ...defaultsFor(item), ...item.options }
+                    return socialTakesCover(accountFor(item.accountId).platform, chosen) ? [item.accountId] : []
+                  })
+                // A private video's thumbnail stays private, which YouTube alone publishes: a public file can't be unpublished.
+                const coverAccess =
+                  youtube && media.some((item) => assets.get(item.assetId)?.storageAccess === "private")
+                    ? "private"
+                    : "public"
                 return (
                   <section
                     key={account.id}
@@ -699,7 +824,7 @@ export function Composer({
                             pressed={destination.mediaItems !== null}
                             onClick={() => {
                               const own = destination.mediaItems === null
-                              if (!own) abortFor(account.id)
+                              if (!own) abort(mediaUploads(account.id))
                               dispatch({ type: "own-media", accountId: account.id, own })
                               save.reset()
                             }}
@@ -725,7 +850,7 @@ export function Composer({
                           <MediaTray
                             label={`Media for ${account.label}`}
                             items={destination.mediaItems}
-                            uploads={uploads.filter((item) => item.accountId === account.id)}
+                            uploads={mediaUploads(account.id)}
                             initialAssets={initialAssets}
                             access={accessFor(youtube)}
                             onFiles={(files) => addFiles(account.id, files, youtube ? access : "public")}
@@ -739,10 +864,41 @@ export function Composer({
                             }
                           />
                         )}
+                        {choices && (
+                          <CoverField
+                            platform={account.platform}
+                            choices={choices}
+                            options={options}
+                            media={media}
+                            sharesMedia={draft.destinations.some(
+                              (item) =>
+                                item.accountId !== account.id &&
+                                socialSameMedia(socialDestinationMedia(draft, item), media),
+                            )}
+                            assets={assets}
+                            cover={destination.cover}
+                            uploads={coverUploads(account.id)}
+                            onImage={(file, frameOf) => {
+                              // One cover: the newest choice takes the place of one still uploading.
+                              for (const item of coverUploads(account.id)) discard(item)
+                              addFiles(account.id, [file], coverAccess, { frameOf })
+                              save.reset()
+                            }}
+                            onUseMedia={(assetId) =>
+                              chooseCover({ type: "cover", accountIds: coverAccounts(), assetId, media })
+                            }
+                            onFrame={(option, ms, videoId) =>
+                              chooseCover({ type: "frame", accountId: account.id, option, ms, videoId })
+                            }
+                            onClear={() => chooseCover({ type: "no-cover", accountId: account.id })}
+                            onRetry={retry}
+                            onDiscard={discard}
+                          />
+                        )}
                         <PlatformFields
                           account={account}
                           options={destination.options}
-                          defaults={defaultsFor(destination)}
+                          defaults={defaults}
                           mediaItems={media}
                           video={media.some((item) => assets.get(item.assetId)?.contentType === "video/mp4")}
                           onChange={(options) => editDestination(account.id, () => ({ options }))}
